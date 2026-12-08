@@ -399,6 +399,21 @@ const automationSchema = new mongoose.Schema({
     enum: ['NOT_STARTED', 'STARTING', 'RUNNING', 'STOPPING', 'STOPPED', 'CRASHED', 'FAILED', 'RECOVERING'],
     default: 'NOT_STARTED',
   },
+  mediaEngine: {
+    type: String,
+    enum: ['GSTREAMER', 'FFMPEG'],
+    default: 'GSTREAMER',
+  },
+  gstreamerStatus: {
+    type: String,
+    enum: ['NOT_STARTED', 'STARTING', 'RUNNING', 'STOPPING', 'STOPPED', 'CRASHED', 'FAILED', 'RECOVERING'],
+    default: 'NOT_STARTED',
+  },
+  mediaEngineStatus: {
+    type: String,
+    enum: ['NOT_STARTED', 'STARTING', 'RUNNING', 'STOPPING', 'STOPPED', 'CRASHED', 'FAILED', 'RECOVERING'],
+    default: 'NOT_STARTED',
+  },
   facebookStatus: {
     type: String,
     enum: ['NOT_STARTED', 'CREATING', 'CREATED', 'CONNECTING', 'LIVE', 'FAILED', 'ENDED'],
@@ -406,7 +421,7 @@ const automationSchema = new mongoose.Schema({
   },
   failureStage: {
     type: String,
-    enum: ['NONE', 'CAMERA', 'RTSP', 'MEDIAMTX', 'FFPROBE', 'FFMPEG', 'FACEBOOK', 'NETWORK'],
+    enum: ['NONE', 'CAMERA', 'RTSP', 'MEDIAMTX', 'FFPROBE', 'FFMPEG', 'GSTREAMER', 'STREAM', 'FACEBOOK', 'NETWORK'],
     default: 'NONE',
   },
   failureCode: {

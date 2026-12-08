@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const { gstreamerRuntimeDetector } = require('./gstreamerRuntimeDetector');
 const { Logger } = require('../utils/logger');
 
@@ -104,9 +105,10 @@ class GStreamerPipelineBuilder {
         memCaps = 'video/x-raw';
       }
 
-      // Queue parameters for camera inputs: minimal latency, leaky downstream
+      // Filter explicitly for media=video RTP pad so RTSP audio/metadata pads never fail video depay negotiation
       const camBranch = [
         `rtspsrc location="${rtspUrl}" protocols=tcp latency=200 drop-on-latency=true`,
+        'application/x-rtp,media=video',
         depay,
         parse,
         decoder,
@@ -118,34 +120,81 @@ class GStreamerPipelineBuilder {
       pipelineParts.push(camBranch);
     });
 
-    // 2. Input-Selector and Program Tee
-    const selectorConfig = 'input-selector name=cam_selector sync-mode=active-edit sync-streams=true cache-buffers=true';
-    pipelineParts.push(`${selectorConfig} ! tee name=program_tee`);
+    // 2. Input-Selector and Program Tee (avoid sync-streams=true deadlock on live RTSP clocks)
+    const selectorConfig = 'input-selector name=cam_selector sync-mode=active-segment';
+    pipelineParts.push(`${selectorConfig} ! identity name=program_probe silent=true ! tee name=program_tee`);
 
     // 3. Audio Source & Distribution Branch
     const hasAudioMuxTarget = Boolean((facebook && facebook.rtmpUrl) || (youtube && youtube.rtmpUrl));
     if (hasAudioMuxTarget) {
-      const audioSourceType = audio.source || 'silence';
-      let audioSrc = 'audiotestsrc wave=silence is-live=true';
-      if (audioSourceType === 'wasapi' && detected.plugins?.wasapisrc) {
-        audioSrc = audio.device ? `wasapisrc device="${audio.device}"` : 'wasapisrc';
-      }
-
+      const audioSourceType = String(audio.source || 'silence').toLowerCase();
       const audioBitrate = (audio.bitrate || 128) * 1000;
-      const audioPipeline = [
-        audioSrc,
-        'audioconvert',
-        'audioresample',
-        'audio/x-raw,rate=48000,channels=2',
-        `voaacenc bitrate=${audioBitrate}`,
-        'aacparse',
-        'tee name=audio_tee'
-      ].join(' ! ');
 
-      pipelineParts.push(audioPipeline);
+      const safeAudioPath = (audio.filePath && fs.existsSync(audio.filePath))
+        ? String(audio.filePath).replace(/\\/g, '/').replace(/"/g, '\\"')
+        : null;
+      const isMp3Track = Boolean(safeAudioPath && safeAudioPath.toLowerCase().endsWith('.mp3'));
+      const mp3Dec = detected.plugins?.mpg123audiodec !== false
+        ? 'mpg123audiodec'
+        : (detected.plugins?.avdecMp3 ? 'avdec_mp3' : null);
+      const hasTrack = Boolean(isMp3Track && mp3Dec);
+      const wasapiElem = detected.plugins?.wasapi2src
+        ? 'wasapi2src'
+        : (detected.plugins?.wasapisrc ? 'wasapisrc' : null);
+      const hasMic = Boolean(wasapiElem);
+      const rawAudioDevice = typeof audio.device === 'string' ? audio.device.trim() : '';
+      const safeWasapiDeviceId = /^\{[0-9a-f.]+\}(?:\.\{[0-9a-f-]+\})?$/i.test(rawAudioDevice) ? rawAudioDevice : null;
+      const micElementStr = safeWasapiDeviceId ? `${wasapiElem} device="${safeWasapiDeviceId}"` : wasapiElem;
+
+      const useMixer = (
+        (audioSourceType === 'uploaded_audio' || audioSourceType === 'mp3' || audioSourceType === 'mic_and_track') &&
+        hasTrack
+      );
+
+      if (useMixer) {
+        // Mix track (and optional mic) into a live-clock audiomixer backed by live silence
+        // so looping audio never stalls flvmux or resets timestamps on live RTSP streams.
+        const loopFlag = audio.loop !== false ? 'true' : 'false';
+        const trackVol = typeof audio.trackVolume === 'number' ? Math.max(0, Math.min(2, audio.trackVolume)) : 0.8;
+        const micVol = typeof audio.micVolume === 'number' ? Math.max(0, Math.min(2, audio.micVolume)) : 1.0;
+
+        pipelineParts.push(
+          `audiomixer name=audio_mix ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! voaacenc bitrate=${audioBitrate} ! aacparse ! tee name=audio_tee`
+        );
+        pipelineParts.push(
+          'audiotestsrc wave=silence is-live=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! queue max-size-buffers=20 leaky=downstream ! audio_mix.'
+        );
+        pipelineParts.push(
+          `multifilesrc location="${safeAudioPath}" loop=${loopFlag} ! mpegaudioparse ! ${mp3Dec} ! audioconvert ! audioresample ! volume volume=${trackVol} ! audio/x-raw,rate=48000,channels=2 ! queue max-size-buffers=50 ! audio_mix.`
+        );
+        if (audioSourceType === 'mic_and_track' && hasMic) {
+          pipelineParts.push(
+            `${micElementStr} ! audioconvert ! audioresample ! volume volume=${micVol} ! audio/x-raw,rate=48000,channels=2 ! queue max-size-buffers=20 leaky=downstream ! audio_mix.`
+          );
+        }
+      } else {
+        let audioSrc = 'audiotestsrc wave=silence is-live=true';
+        if ((audioSourceType === 'wasapi' || audioSourceType === 'mic_and_track' || audioSourceType === 'microphone') && hasMic) {
+          audioSrc = micElementStr;
+        }
+
+        const audioPipelineParts = [
+          audioSrc,
+          'audioconvert',
+          'audioresample',
+          'audio/x-raw,rate=48000,channels=2',
+          `voaacenc bitrate=${audioBitrate}`,
+          'aacparse',
+          'tee name=audio_tee'
+        ];
+        pipelineParts.push(audioPipelineParts.join(' ! '));
+      }
     }
 
-    // 4. Facebook Live Branch (Target: 1080p60 H.264 CBR, GOP=120 or GOP=60 for 30fps)
+    const hasD3d11Convert = detected.plugins?.d3d11convert !== false;
+    const hasVideoRate = detected.plugins?.videorate !== false;
+
+    // 4. Facebook Live Branch (Target: 1080p30/60 H.264 CBR, 2s keyframe interval)
     if (facebook && facebook.rtmpUrl) {
       const fbWidth = facebook.width || 1920;
       const fbHeight = facebook.height || 1080;
@@ -161,16 +210,15 @@ class GStreamerPipelineBuilder {
         fps: fbFps
       });
 
-      let scaleElement = '';
-      if (pipelineUsesD3D11) {
-        if (bestH264Enc.startsWith('amf') || bestH264Enc.startsWith('d3d11')) {
-          scaleElement = `d3d11scale ! video/x-raw(memory:D3D11Memory),width=${fbWidth},height=${fbHeight},framerate=${fbFps}/1`;
-        } else {
-          scaleElement = `d3d11scale ! video/x-raw(memory:D3D11Memory),width=${fbWidth},height=${fbHeight},framerate=${fbFps}/1 ! d3d11download ! video/x-raw,width=${fbWidth},height=${fbHeight},framerate=${fbFps}/1 ! videoconvert`;
-        }
-      } else {
-        scaleElement = `videoscale ! videoconvert ! video/x-raw,width=${fbWidth},height=${fbHeight},framerate=${fbFps}/1`;
-      }
+      const scaleElement = this._buildScalerBranch({
+        pipelineUsesD3D11,
+        encoderName: bestH264Enc,
+        width: fbWidth,
+        height: fbHeight,
+        fps: fbFps,
+        hasD3d11Convert,
+        hasVideoRate
+      });
 
       const fbVideoBranch = [
         'program_tee.',
@@ -187,25 +235,27 @@ class GStreamerPipelineBuilder {
         'fb_mux.audio'
       ].join(' ! ');
 
-      const fbSinkBranch = `flvmux name=fb_mux streamable=true enforce-increasing-timestamps=true ! rtmp2sink location="${facebook.rtmpUrl}"`;
+      const fbSinkBranch = `flvmux name=fb_mux streamable=true enforce-increasing-timestamps=true ! rtmp2sink name=fb_sink location="${facebook.rtmpUrl}"`;
 
       pipelineParts.push(fbVideoBranch);
       pipelineParts.push(fbAudioBranch);
       pipelineParts.push(fbSinkBranch);
     }
 
-    // 5. YouTube Live Branch (Target: 1440p60 H.265/H.264 CBR, GOP=120)
+    // 5. YouTube Live Branch (FLV/RTMP muxer requires H.264 video; scales up to 2160p60 CBR)
     if (youtube && youtube.rtmpUrl) {
       const ytWidth = youtube.width || 2560;
       const ytHeight = youtube.height || 1440;
       const ytFps = youtube.fps || 60;
       const ytGop = Math.round(ytFps * 2);
       const ytBitrate = youtube.bitrate || 14000;
-      const requestedCodec = String(youtube.codec || 'h265').toLowerCase();
-      const useH265 = (requestedCodec.includes('265') || requestedCodec.includes('hevc')) && bestH265Enc !== 'x265enc';
+      const requestedCodec = String(youtube.codec || 'h264').toLowerCase();
+      if (requestedCodec.includes('265') || requestedCodec.includes('hevc')) {
+        logger.debug('YouTube RTMP FLV muxer (flvmux) requires H.264; using H.264 encoder for YouTube RTMP stream.');
+      }
 
-      const encCodec = useH265 ? 'h265' : 'h264';
-      const encName = useH265 ? bestH265Enc : bestH264Enc;
+      const encCodec = 'h264';
+      const encName = bestH264Enc;
 
       const ytEncStr = this._buildEncoderString({
         codec: encCodec,
@@ -215,25 +265,22 @@ class GStreamerPipelineBuilder {
         fps: ytFps
       });
 
-      const parseStr = encCodec === 'h265' ? 'h265parse config-interval=1' : 'h264parse config-interval=1';
-
-      let scaleElement = '';
-      if (pipelineUsesD3D11) {
-        if (encName.startsWith('amf') || encName.startsWith('d3d11')) {
-          scaleElement = `d3d11scale ! video/x-raw(memory:D3D11Memory),width=${ytWidth},height=${ytHeight},framerate=${ytFps}/1`;
-        } else {
-          scaleElement = `d3d11scale ! video/x-raw(memory:D3D11Memory),width=${ytWidth},height=${ytHeight},framerate=${ytFps}/1 ! d3d11download ! video/x-raw,width=${ytWidth},height=${ytHeight},framerate=${ytFps}/1 ! videoconvert`;
-        }
-      } else {
-        scaleElement = `videoscale ! videoconvert ! video/x-raw,width=${ytWidth},height=${ytHeight},framerate=${ytFps}/1`;
-      }
+      const scaleElement = this._buildScalerBranch({
+        pipelineUsesD3D11,
+        encoderName: encName,
+        width: ytWidth,
+        height: ytHeight,
+        fps: ytFps,
+        hasD3d11Convert,
+        hasVideoRate
+      });
 
       const ytVideoBranch = [
         'program_tee.',
         'queue name=yt_q max-size-buffers=60 max-size-time=2000000000 max-size-bytes=0 leaky=downstream',
         scaleElement,
         ytEncStr,
-        parseStr,
+        'h264parse config-interval=1',
         'yt_mux.video'
       ].join(' ! ');
 
@@ -243,7 +290,7 @@ class GStreamerPipelineBuilder {
         'yt_mux.audio'
       ].join(' ! ');
 
-      const ytSinkBranch = `flvmux name=yt_mux streamable=true enforce-increasing-timestamps=true ! rtmp2sink location="${youtube.rtmpUrl}"`;
+      const ytSinkBranch = `flvmux name=yt_mux streamable=true enforce-increasing-timestamps=true ! rtmp2sink name=yt_sink location="${youtube.rtmpUrl}"`;
 
       pipelineParts.push(ytVideoBranch);
       pipelineParts.push(ytAudioBranch);
@@ -283,6 +330,23 @@ class GStreamerPipelineBuilder {
   }
 
   /**
+   * Builds uniform resolution, color-format, and framerate-pacing branch.
+   * Ensures variable/non-matching camera FPS (e.g. 25fps CCTV) converts cleanly
+   * to target RTMP CBR FPS (30/60) without caps negotiation failures.
+   */
+  _buildScalerBranch({ pipelineUsesD3D11, encoderName, width, height, fps, hasD3d11Convert, hasVideoRate }) {
+    const rateElem = hasVideoRate ? 'videorate ! ' : '';
+    if (pipelineUsesD3D11) {
+      const gpuPre = hasD3d11Convert ? 'd3d11convert ! d3d11scale' : 'd3d11scale';
+      if (encoderName.startsWith('amf') || encoderName.startsWith('d3d11')) {
+        return `${gpuPre} ! ${rateElem}video/x-raw(memory:D3D11Memory),width=${width},height=${height},framerate=${fps}/1`;
+      }
+      return `${gpuPre} ! ${rateElem}video/x-raw(memory:D3D11Memory),width=${width},height=${height},framerate=${fps}/1 ! d3d11download ! video/x-raw,width=${width},height=${height},framerate=${fps}/1 ! videoconvert`;
+    }
+    return `videoscale ! videoconvert ! ${rateElem}video/x-raw,width=${width},height=${height},framerate=${fps}/1`;
+  }
+
+  /**
    * Builds encoder string with exact hardware vendor parameter tuning.
    * Intel QSV (low-power, CBR)
    * AMD AMF (usage=ultralow-latency, rate-control=cbr)
@@ -291,16 +355,16 @@ class GStreamerPipelineBuilder {
    */
   _buildEncoderString({ codec, encoderName, bitrateKbps, gopSize, fps }) {
     if (encoderName === 'qsvh264enc') {
-      return `qsvh264enc bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr low-power=true`;
+      return `qsvh264enc bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr`;
     }
     if (encoderName === 'qsvh265enc') {
-      return `qsvh265enc bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr low-power=true`;
+      return `qsvh265enc bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr`;
     }
     if (encoderName === 'amfh264enc') {
-      return `amfh264enc bitrate=${bitrateKbps} max-bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr usage=ultralow-latency`;
+      return `amfh264enc bitrate=${bitrateKbps} max-bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr usage=ultra-low-latency`;
     }
     if (encoderName === 'amfh265enc') {
-      return `amfh265enc bitrate=${bitrateKbps} max-bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr usage=ultralow-latency`;
+      return `amfh265enc bitrate=${bitrateKbps} max-bitrate=${bitrateKbps} gop-size=${gopSize} rate-control=cbr usage=ultra-low-latency`;
     }
     if (encoderName === 'nvh264enc') {
       return `nvh264enc bitrate=${bitrateKbps} gop-size=${gopSize} rc-mode=cbr`;

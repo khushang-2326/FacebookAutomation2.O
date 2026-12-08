@@ -138,13 +138,18 @@ function setupBundledBinaries() {
   const os = require('os');
   const homedir = os.homedir();
   const gstCandidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'gstreamer', 'bin') : null,
+    process.execPath ? path.join(path.dirname(process.execPath), 'resources', 'gstreamer', 'bin') : null,
+    process.execPath ? path.join(path.dirname(process.execPath), 'gstreamer', 'bin') : null,
+    path.resolve(__dirname, '..', 'build-resources', 'gstreamer', 'bin'),
+    path.join(process.cwd(), 'build-resources', 'gstreamer', 'bin'),
+    bundledBinDir ? path.join(bundledBinDir, 'gstreamer', 'bin') : null,
     process.env.GSTREAMER_BIN,
     process.env.GSTREAMER_1_0_ROOT_MSVC_X86_64 ? path.join(process.env.GSTREAMER_1_0_ROOT_MSVC_X86_64, 'bin') : null,
     process.env.GSTREAMER_ROOT ? path.join(process.env.GSTREAMER_ROOT, 'bin') : null,
     path.join(homedir, 'AppData', 'Local', 'Programs', 'gstreamer', '1.0', 'msvc_x86_64', 'bin'),
     'C:\\gstreamer\\1.0\\msvc_x86_64\\bin',
-    'C:\\Program Files\\gstreamer\\1.0\\msvc_x86_64\\bin',
-    bundledBinDir ? path.join(bundledBinDir, 'gstreamer', 'bin') : null
+    'C:\\Program Files\\gstreamer\\1.0\\msvc_x86_64\\bin'
   ].filter(Boolean);
 
   let gstBinDir = null;
@@ -162,12 +167,46 @@ function setupBundledBinaries() {
     const gstPluginDir = path.join(gstRootDir, 'lib', 'gstreamer-1.0');
     if (fs.existsSync(gstPluginDir)) {
       process.env.GST_PLUGIN_PATH = gstPluginDir;
+      process.env.GST_PLUGIN_SYSTEM_PATH = gstPluginDir;
     }
+    const gstScanner = path.join(gstRootDir, 'libexec', 'gstreamer-1.0', 'gst-plugin-scanner.exe');
+    if (fs.existsSync(gstScanner)) {
+      process.env.GST_PLUGIN_SCANNER = gstScanner;
+    }
+    process.env.GST_REGISTRY = path.join(userDataPath, 'gstreamer-registry.bin');
     process.env.PATH = `${gstBinDir}${path.delimiter}${process.env.PATH || ''}`;
     log(`[Electron] GStreamer runtime environment configured: ${gstBinDir}`);
     log(`[Electron] GST_PLUGIN_PATH: ${process.env.GST_PLUGIN_PATH || 'default'}`);
+    log(`[Electron] GST_REGISTRY: ${process.env.GST_REGISTRY}`);
   } else {
     log('[Electron] Note: GStreamer runtime not detected in standard paths.');
+  }
+
+  // Discover and configure Python runtime environment on Windows
+  const pythonCandidates = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'python-runtime', 'python.exe') : null,
+    process.execPath ? path.join(path.dirname(process.execPath), 'resources', 'python-runtime', 'python.exe') : null,
+    path.resolve(__dirname, '..', 'build-resources', 'python-runtime', 'python.exe'),
+    path.join(process.cwd(), 'build-resources', 'python-runtime', 'python.exe'),
+    process.env.PYTHON_PATH,
+    path.join(homedir, 'AppData', 'Local', 'Programs', 'Python', 'Python311', 'python.exe'),
+    'C:\\Python311\\python.exe'
+  ].filter(Boolean);
+
+  let resolvedPythonExe = null;
+  for (const pyPath of pythonCandidates) {
+    if (fs.existsSync(pyPath)) {
+      resolvedPythonExe = pyPath;
+      break;
+    }
+  }
+
+  if (resolvedPythonExe) {
+    process.env.PYTHON_PATH = resolvedPythonExe;
+    process.env.PATH = `${path.dirname(resolvedPythonExe)}${path.delimiter}${process.env.PATH || ''}`;
+    log(`[Electron] Python runtime environment configured: ${resolvedPythonExe}`);
+  } else {
+    log('[Electron] Note: Python runtime not detected in standard paths. Fallback to system python.');
   }
 }
 

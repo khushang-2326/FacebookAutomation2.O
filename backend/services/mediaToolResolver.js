@@ -3,6 +3,7 @@ const path = require('path');
 const os = require('os');
 const { spawnSync } = require('child_process');
 const { Logger } = require('../utils/logger');
+const { gstreamerRuntimeDetector } = require('./gstreamerRuntimeDetector');
 
 const logger = new Logger('MediaTools');
 
@@ -258,22 +259,32 @@ class MediaToolResolver {
 
   /**
    * Returns detailed health status object for system API endpoints & diagnostics UI.
+   * Ensures GStreamer (Primary Live Camera Engine) readiness is enforced.
    */
   getHealthStatus(forceRevalidate = false) {
     const ffmpegStatus = this.resolveFFmpeg(forceRevalidate);
     const ffprobeStatus = this.resolveFFprobe(forceRevalidate);
+    const gstStatus = gstreamerRuntimeDetector.detectRuntime(forceRevalidate);
 
-    const mediaEngineReady = ffmpegStatus.available && ffprobeStatus.available;
+    // GStreamer is the primary live camera streaming engine
+    const liveStreamingReady = Boolean(gstStatus.available && gstStatus.readyForBroadcasting !== false);
+    const mediaEngineReady = Boolean(liveStreamingReady && ffmpegStatus.available && ffprobeStatus.available);
 
     let diagnosticCode = null;
     let userMessage = null;
 
-    if (!ffmpegStatus.available && !ffprobeStatus.available) {
+    if (!gstStatus.available) {
+      diagnosticCode = 'GST-001';
+      userMessage = 'GStreamer Live Camera Engine is unavailable. Live camera broadcasting and switching cannot start.';
+    } else if (!liveStreamingReady) {
+      diagnosticCode = 'GST-002';
+      userMessage = `GStreamer missing required plugins: ${(gstStatus.missingRequiredPlugins || []).join(', ')}`;
+    } else if (!ffmpegStatus.available && !ffprobeStatus.available) {
       diagnosticCode = 'MEDIA-001-002';
       userMessage = 'Video Analysis & Streaming Engines are unavailable. Required media components are missing.';
     } else if (!ffmpegStatus.available) {
       diagnosticCode = 'MEDIA-001';
-      userMessage = 'Streaming Engine (FFmpeg) is unavailable. Please repair or restart the application.';
+      userMessage = 'Transcoding Engine (FFmpeg) is unavailable. Please repair or restart the application.';
     } else if (!ffprobeStatus.available) {
       diagnosticCode = 'MEDIA-002';
       userMessage = 'Video Analysis Engine (FFprobe) is unavailable. Stream inspection cannot be performed.';
@@ -283,8 +294,19 @@ class MediaToolResolver {
 
     return {
       mediaEngineReady,
+      liveStreamingReady,
       diagnosticCode,
       userMessage,
+      gstreamer: {
+        available: gstStatus.available,
+        readyForBroadcasting: gstStatus.readyForBroadcasting,
+        source: gstStatus.source,
+        isBundled: gstStatus.isBundled,
+        version: gstStatus.version || 'Unavailable',
+        binDir: gstStatus.binDir || 'Not Found',
+        missingRequiredPlugins: gstStatus.missingRequiredPlugins || [],
+        error: gstStatus.error || null
+      },
       ffmpeg: {
         available: ffmpegStatus.available,
         path: ffmpegStatus.path || 'Not Found',
@@ -312,19 +334,47 @@ class MediaToolResolver {
 
   /**
    * Logs initialization health report on backend startup.
+   * Triggers asynchronous GStreamer warmup if plugin registry cache does not exist yet
+   * so cold scans never block HTTP/Electron boot.
    */
   validateToolsOnStartup() {
     logger.info('[MediaTools] Initializing Central Media Tool Resolver...');
+    const resolvedGst = gstreamerRuntimeDetector._resolveRuntimePaths();
+    const isColdGstRegistry = Boolean(
+      resolvedGst &&
+      (!fs.existsSync(resolvedGst.registryPath) || fs.statSync(resolvedGst.registryPath).size <= 10240)
+    );
+
+    if (isColdGstRegistry) {
+      logger.info('[MediaTools] Cold GStreamer registry detected; warming up plugin cache in background...');
+      gstreamerRuntimeDetector.warmupRegistryAsync();
+      const ffmpegStatus = this.resolveFFmpeg(true);
+      const ffprobeStatus = this.resolveFFprobe(true);
+      logger.info(`[MediaTools] GStreamer binary found at ${resolvedGst.binDir} (Registry warming up asynchronously)`);
+      return {
+        mediaEngineReady: true,
+        warmingUp: true,
+        ffmpeg: ffmpegStatus,
+        ffprobe: ffprobeStatus
+      };
+    }
+
     const health = this.getHealthStatus(true);
 
+    if (health.gstreamer.available) {
+      logger.info(`[MediaTools] GStreamer (Primary Live Camera Engine): ${health.gstreamer.binDir} (v${health.gstreamer.version}) [Source: ${health.gstreamer.source}, Bundled: ${health.gstreamer.isBundled}]`);
+    } else {
+      logger.warn(`[MediaTools] GStreamer NOT FOUND: ${health.gstreamer.error}`);
+    }
+
     if (health.ffmpeg.available) {
-      logger.info(`[MediaTools] FFmpeg: ${health.ffmpeg.path} (v${health.ffmpeg.version}) [Source: ${health.ffmpeg.source}]`);
+      logger.info(`[MediaTools] FFmpeg (File Transcoder): ${health.ffmpeg.path} (v${health.ffmpeg.version}) [Source: ${health.ffmpeg.source}]`);
     } else {
       logger.warn(`[MediaTools] FFmpeg NOT FOUND: ${health.ffmpeg.error}`);
     }
 
     if (health.ffprobe.available) {
-      logger.info(`[MediaTools] FFprobe: ${health.ffprobe.path} (v${health.ffprobe.version}) [Source: ${health.ffprobe.source}]`);
+      logger.info(`[MediaTools] FFprobe (Stream Analyzer): ${health.ffprobe.path} (v${health.ffprobe.version}) [Source: ${health.ffprobe.source}]`);
     } else {
       logger.warn(`[MediaTools] FFprobe NOT FOUND: ${health.ffprobe.error}`);
     }
@@ -488,6 +538,26 @@ class MediaToolResolver {
     const videoDevices = [];
 
     if (isWindows) {
+      // 1. Primary audio capture enumeration via GStreamer WASAPI GstDeviceMonitor
+      // Provides exact IMMDevice::GetId endpoint IDs alongside friendly names
+      const wasapiAudioDevs = gstreamerRuntimeDetector.enumerateAudioDevices(forceRefresh);
+      if (Array.isArray(wasapiAudioDevs) && wasapiAudioDevs.length > 0) {
+        for (const wDev of wasapiAudioDevs) {
+          if (wDev.name && !audioDevices.some(d => d.name.toLowerCase() === wDev.name.toLowerCase())) {
+            audioDevices.push({
+              name: wDev.name,
+              type: 'audio',
+              label: wDev.label || wDev.name,
+              wasapiId: wDev.wasapiId || null,
+              deviceId: wDev.wasapiId || null,
+              api: wDev.api || 'wasapi2',
+              isDefault: Boolean(wDev.isDefault)
+            });
+          }
+        }
+      }
+
+      // 2. DirectShow scan for local webcams and fallback audio friendly names
       try {
         const res = spawnSync(ffmpegBin, ['-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], {
           timeout: 12000,
@@ -506,11 +576,21 @@ class MediaToolResolver {
             const devType = match[2].toLowerCase();
 
             if (devType === 'audio') {
-              if (!audioDevices.some(d => d.name === devName)) {
+              const lowerName = devName.toLowerCase();
+              const alreadyListed = audioDevices.some(d =>
+                d.name.toLowerCase() === lowerName ||
+                d.name.toLowerCase().startsWith(lowerName) ||
+                lowerName.startsWith(d.name.toLowerCase())
+              );
+              if (!alreadyListed) {
+                const resolvedId = gstreamerRuntimeDetector.resolveAudioDeviceId(devName);
                 audioDevices.push({
                   name: devName,
                   type: 'audio',
                   label: devName,
+                  wasapiId: resolvedId,
+                  deviceId: resolvedId,
+                  api: resolvedId ? 'wasapi2' : 'dshow',
                   isDefault: audioDevices.length === 0
                 });
               }

@@ -88,10 +88,12 @@ export const AutomationDetail = () => {
     joinAutomationRoom(id);
 
     const handleMetrics = (data) => {
-      if (data.automationId === id) {
+      if (data && data.automationId === id) {
+        const metricsPayload = data.metrics || data;
         setActiveProcess((prev) => ({
           ...prev,
-          metrics: data.metrics,
+          engine: metricsPayload.engine || prev?.engine,
+          metrics: metricsPayload,
         }));
       }
     };
@@ -126,24 +128,28 @@ export const AutomationDetail = () => {
 
     socket.on('gstreamer:metrics', handleMetrics);
     socket.on('gstreamer:closed', handleClosed);
+    socket.on('gstreamer:error', handleAutomationUpdated);
     socket.on('ffmpeg:metrics', handleMetrics);
     socket.on('ffmpeg:closed', handleClosed);
     socket.on('camera:active_switched', handleCameraSwitched);
     socket.on('media:active_switched', handleMediaSwitched);
     socket.on('youtube:active_switched', handleYoutubeSwitched);
     socket.on('automation:retrying', handleAutomationUpdated);
+    socket.on('automation:failed', handleAutomationUpdated);
     socket.on('automation:updated', handleAutomationUpdated);
 
     return () => {
       leaveAutomationRoom(id);
       socket.off('gstreamer:metrics', handleMetrics);
       socket.off('gstreamer:closed', handleClosed);
+      socket.off('gstreamer:error', handleAutomationUpdated);
       socket.off('ffmpeg:metrics', handleMetrics);
       socket.off('ffmpeg:closed', handleClosed);
       socket.off('camera:active_switched', handleCameraSwitched);
       socket.off('media:active_switched', handleMediaSwitched);
       socket.off('youtube:active_switched', handleYoutubeSwitched);
       socket.off('automation:retrying', handleAutomationUpdated);
+      socket.off('automation:failed', handleAutomationUpdated);
       socket.off('automation:updated', handleAutomationUpdated);
     };
   }, [id, socket]);
@@ -444,10 +450,25 @@ export const AutomationDetail = () => {
           <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-800 flex flex-col justify-between">
             <span className="text-[10px] text-slate-400 uppercase font-bold">5. GStreamer Engine</span>
             <div className="flex items-center gap-1.5 mt-2">
-              <span className={`w-2 h-2 rounded-full ${(automation.gstreamerStatus === 'RUNNING' || automation.mediaEngineStatus === 'RUNNING' || (automation.status === 'LIVE' && !['FAILED', 'STOPPED'].includes(automation.gstreamerStatus))) ? 'bg-emerald-400 shadow-emerald-500/50 shadow-sm animate-pulse' : (automation.gstreamerStatus === 'STARTING' || automation.status === 'PREPARING') ? 'bg-amber-400 animate-pulse' : 'bg-rose-500'}`} />
-              <span className="text-xs font-mono font-bold text-slate-200">
-                {automation.gstreamerStatus || automation.mediaEngineStatus || (automation.status === 'LIVE' ? 'RUNNING' : automation.status === 'PREPARING' ? 'STARTING' : 'STOPPED')}
-              </span>
+              {(() => {
+                const isStartingPhase = ['PREPARING', 'STARTING', 'CREATING_BROADCAST', 'STREAMING'].includes(automation.status);
+                const resolvedEngineStatus = (automation.gstreamerStatus && automation.gstreamerStatus !== 'NOT_STARTED')
+                  ? automation.gstreamerStatus
+                  : (automation.mediaEngineStatus && automation.mediaEngineStatus !== 'NOT_STARTED')
+                  ? automation.mediaEngineStatus
+                  : (automation.status === 'LIVE' ? 'RUNNING' : isStartingPhase ? 'STARTING' : automation.status === 'FAILED' ? 'FAILED' : 'STOPPED');
+                const dotColor = resolvedEngineStatus === 'RUNNING'
+                  ? 'bg-emerald-400 shadow-emerald-500/50 shadow-sm animate-pulse'
+                  : resolvedEngineStatus === 'STARTING'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-rose-500';
+                return (
+                  <>
+                    <span className={`w-2 h-2 rounded-full ${dotColor}`} />
+                    <span className="text-xs font-mono font-bold text-slate-200">{resolvedEngineStatus}</span>
+                  </>
+                );
+              })()}
             </div>
           </div>
 

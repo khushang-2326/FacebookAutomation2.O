@@ -29,6 +29,16 @@ function killRunningInstances() {
 try {
   killRunningInstances();
 
+  log('Verifying Bundled GStreamer & Python Runtimes for Installer...');
+  const gstCheck = path.join(rootDir, 'build-resources', 'gstreamer', 'bin', 'gst-launch-1.0.exe');
+  const pyCheck = path.join(rootDir, 'build-resources', 'python-runtime', 'python.exe');
+  if (!fs.existsSync(gstCheck) || !fs.existsSync(pyCheck)) {
+    log('Bundled runtimes not found. Executing prepare-bundled-runtimes.js...');
+    run('node scripts/prepare-bundled-runtimes.js');
+  } else {
+    console.log('✓ Bundled GStreamer and Python runtimes verified in build-resources.');
+  }
+
   log('Compiling Frontend SPA Assets...');
   run('npm run build:frontend');
 

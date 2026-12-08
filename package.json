@@ -39,6 +39,20 @@
         ]
       },
       {
+        "from": "build-resources/gstreamer",
+        "to": "gstreamer",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "build-resources/python-runtime",
+        "to": "python-runtime",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
         "from": "build/vc_redist.x64.exe",
         "to": "vc_redist.x64.exe"
       }
@@ -67,7 +81,8 @@
       "artifactName": "${productName} Setup.${ext}"
     },
     "asarUnpack": [
-      "**/node_modules/mongodb-memory-server/**/*"
+      "**/node_modules/mongodb-memory-server/**/*",
+      "backend/services/gstreamer_engine.py"
     ]
   },
   "keywords": [

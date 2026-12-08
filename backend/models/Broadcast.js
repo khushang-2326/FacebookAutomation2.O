@@ -96,7 +96,7 @@ const broadcastSchema = new mongoose.Schema({
   },
   failureStage: {
     type: String,
-    enum: ['NONE', 'CAMERA', 'RTSP', 'MEDIAMTX', 'FFPROBE', 'FFMPEG', 'FACEBOOK', 'NETWORK'],
+    enum: ['NONE', 'CAMERA', 'RTSP', 'MEDIAMTX', 'FFPROBE', 'FFMPEG', 'GSTREAMER', 'STREAM', 'FACEBOOK', 'NETWORK'],
     default: 'NONE',
   },
   failureCode: {

@@ -563,9 +563,16 @@ const SystemDiagnosticsPanel = () => {
             </div>
             {diagData?.gstreamer?.gstreamerAvailable ? (
               <div className="mt-1 space-y-1 text-[11px] text-slate-400 font-mono">
+                {diagData?.gstreamer?.binDir && (
+                  <p className="text-[11px] text-slate-500 font-mono truncate" title={diagData.gstreamer.binDir}>
+                    Path: {diagData.gstreamer.binDir}
+                  </p>
+                )}
                 <div className="flex justify-between">
                   <span>Version:</span>
-                  <span className="text-slate-200">{diagData?.gstreamer?.version || '1.28.9'}</span>
+                  <span className="text-slate-200">
+                    {diagData?.gstreamer?.version || '1.28.9'} ({diagData?.gstreamer?.isBundled ? 'Bundled (Resources)' : (diagData?.gstreamer?.source || 'System')})
+                  </span>
                 </div>
                 <div className="flex justify-between">
                   <span>D3D11 Zero-Copy:</span>

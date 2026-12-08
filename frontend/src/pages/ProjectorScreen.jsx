@@ -53,8 +53,8 @@ const ProjectorWebcamScreen = ({
     activeAutomation &&
     (activeAutomation.status === 'LIVE' ||
      activeAutomation.status === 'ROTATING' ||
-     activeAutomation.status === 'STREAMING' ||
-     activeAutomation.ffmpegStatus === 'RUNNING')
+     activeAutomation.gstreamerStatus === 'RUNNING' ||
+     (activeAutomation.mediaEngine !== 'GSTREAMER' && activeAutomation.ffmpegStatus === 'RUNNING'))
   );
 
   const startWebcam = useCallback(async () => {

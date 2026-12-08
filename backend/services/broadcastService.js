@@ -216,14 +216,7 @@ class BroadcastService {
       }
 
       const cleanAutoId = automation._id.toString().slice(-12);
-      mediaMtxPathName = `live_${cleanAutoId}`;
       const firstRtsp = preparedSources.find(s => s.type === 'RTSP');
-      targetInputRtspUrl = firstRtsp ? firstRtsp.targetInputUrl : null;
-      automation.cameraStatus = 'ONLINE';
-      automation.rtspStatus = 'CONNECTED';
-      automation.mediamtxStatus = 'READY';
-      automation.ffprobeStatus = 'READY';
-      automation.mediaMtxPath = mediaMtxPathName;
 
       // Determine initial active slot according to lifecycle:
       // - Fresh start (rotationIndex === 1, or previous status was STOPPED, IDLE, or PREPARING): strictly Slot 1 (index 0).
@@ -232,11 +225,23 @@ class BroadcastService {
       const startingSlotIdx = (!isFreshStart && typeof automation.currentCameraSlotIndex === 'number' && automation.currentCameraSlotIndex >= 0 && automation.currentCameraSlotIndex < preparedSources.length)
         ? automation.currentCameraSlotIndex
         : 0;
+      const activeSource = preparedSources[startingSlotIdx] || preparedSources[0];
+
+      // Point MediaMTX preview path to the active RTSP camera's registered MediaMTX proxy path
+      // so WebRTC/LL-HLS in-app previews play live immediately with zero extra GStreamer encoding overhead.
+      mediaMtxPathName = activeSource?.mediaMtxPath
+        || (activeSource?.camera ? cameraService.getMediaMtxPath(activeSource.camera) : null)
+        || firstRtsp?.mediaMtxPath
+        || `live_${cleanAutoId}`;
+      targetInputRtspUrl = activeSource?.targetInputUrl || firstRtsp?.targetInputUrl || null;
+      automation.cameraStatus = 'ONLINE';
+      automation.rtspStatus = 'CONNECTED';
+      automation.mediamtxStatus = 'READY';
+      automation.ffprobeStatus = 'READY';
+      automation.mediaMtxPath = mediaMtxPathName;
       automation.currentCameraSlotIndex = startingSlotIdx;
       automation.cameraStreamStartedAt = new Date();
       await automation.save();
-
-      const activeSource = preparedSources[startingSlotIdx] || preparedSources[0];
 
       mediaOrCamera = {
         isMultiCamera: true,
@@ -306,6 +311,7 @@ class BroadcastService {
       automation.mediamtxStatus = 'READY';
       automation.mediaMtxPath = mediaMtxPathName;
       targetInputRtspUrl = mtxResult.rtspUrl;
+      mediaOrCamera.targetInputUrl = mtxResult.rtspUrl;
       automation.ffprobeStatus = 'READY';
       await automation.save();
     } else {
@@ -451,7 +457,7 @@ class BroadcastService {
       automation.mediaEngine = 'GSTREAMER';
       automation.gstreamerStatus = 'STARTING';
       automation.mediaEngineStatus = 'STARTING';
-      automation.ffmpegStatus = 'RUNNING'; // backwards compatibility for status badges
+      automation.ffmpegStatus = 'NOT_STARTED';
       await automation.save();
       logger.info(`[BroadcastService] Pre-flight: GStreamer media engine validated for live camera streaming.`);
     } else {
@@ -704,7 +710,6 @@ class BroadcastService {
         automation.mediaEngine = 'GSTREAMER';
         automation.gstreamerStatus = 'RUNNING';
         automation.mediaEngineStatus = 'RUNNING';
-        automation.ffmpegStatus = 'RUNNING';
       } else {
         logger.info(`[BroadcastService] Spawning static media stream via FFmpeg for Broadcast ${broadcast._id}`);
         await ffmpegService.startStream(broadcast, automation, mediaOrCamera, finalStreamTarget, {
@@ -722,7 +727,10 @@ class BroadcastService {
 
       automation.status = 'LIVE';
       automation.facebookStatus = 'LIVE';
-      automation.ffmpegStatus = 'RUNNING';
+      automation.mediaEngine = isCameraStream ? 'GSTREAMER' : 'FFMPEG';
+      automation.gstreamerStatus = isCameraStream ? 'RUNNING' : 'NOT_STARTED';
+      automation.mediaEngineStatus = 'RUNNING';
+      automation.ffmpegStatus = isCameraStream ? automation.ffmpegStatus : 'RUNNING';
       automation.healthStatus = 'HEALTHY';
       automation.lastError = null;
       automation.retryCount = 0; // Reset retry counter on successful live stream
@@ -755,7 +763,13 @@ class BroadcastService {
 
       return broadcast;
     } catch (streamError) {
-      const failureStage = streamError.stage || 'FFMPEG';
+      const isCamFail = Boolean(
+        isRtspCamera ||
+        isLocalCamera ||
+        (automation.cameraSchedules && automation.cameraSchedules.length > 0) ||
+        automation.mediaEngine === 'GSTREAMER'
+      );
+      const failureStage = streamError.stage || (isCamFail ? 'GSTREAMER' : 'FFMPEG');
       logger.error(`Failed to launch stream for Broadcast ${broadcast._id} (Stage: ${failureStage}): ${streamError.message}`);
       broadcast.status = 'FAILED';
       broadcast.failureStage = failureStage;
@@ -763,11 +777,27 @@ class BroadcastService {
       await broadcast.save();
 
       automation.status = 'FAILED';
-      automation.ffmpegStatus = 'FAILED';
+      automation.gstreamerStatus = isCamFail ? 'FAILED' : automation.gstreamerStatus;
+      automation.mediaEngineStatus = 'FAILED';
+      automation.facebookStatus = 'FAILED';
+      automation.ffmpegStatus = isCamFail ? 'NOT_STARTED' : 'FAILED';
       automation.failureStage = failureStage;
       automation.healthStatus = 'ERROR';
       automation.lastError = streamError.message;
       await automation.save();
+
+      // Release MediaMTX proxy paths on failure so background camera preview stops cleanly
+      if (mediaMtxPathName) {
+        await mediamtxService.removeProxyPath(mediaMtxPathName, automation._id).catch(() => {});
+      }
+      if (Array.isArray(automation.cameraSchedules)) {
+        for (const sched of automation.cameraSchedules) {
+          if (sched.cameraId) {
+            const camPath = cameraService.getMediaMtxPath(sched.cameraId);
+            await mediamtxService.removeProxyPath(camPath, automation._id).catch(() => {});
+          }
+        }
+      }
 
       if (
         page && 
@@ -848,6 +878,8 @@ class BroadcastService {
       { _id: broadcast.automationId },
       {
         $set: {
+          gstreamerStatus: 'STOPPED',
+          mediaEngineStatus: 'STOPPED',
           ffmpegStatus: 'STOPPED',
           facebookStatus: 'ENDED',
           mediamtxStatus: 'STOPPED'
@@ -914,7 +946,7 @@ class BroadcastService {
       const selectedCameraName = selectedSched?.cameraName || selectedSched?.deviceName || (selectedSched?.cameraId?.name) || `Camera Slot #${idx + 1}`;
       const targetDuration = Math.max(1, selectedSched?.durationSeconds || 20);
 
-      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.ffmpegStatus === 'RUNNING';
+      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.gstreamerStatus === 'RUNNING' || automation.ffmpegStatus === 'RUNNING';
       const broadcast = automation.activeBroadcastId ? await Broadcast.findById(automation.activeBroadcastId) : null;
 
       if (!isLive || !broadcast) {
@@ -961,6 +993,14 @@ class BroadcastService {
         const gstRes = await gstreamerService.switchCamera(broadcast._id, idx);
 
         const now = new Date();
+        const nextMediaMtxPath = (selectedSched?.cameraType !== 'WEBCAM' && selectedSched?.cameraId)
+          ? (selectedSched.cameraId.mediaMtxPath || cameraService.getMediaMtxPath(selectedSched.cameraId))
+          : null;
+        if (nextMediaMtxPath) {
+          automation.mediaMtxPath = nextMediaMtxPath;
+          broadcast.mediaMtxPath = nextMediaMtxPath;
+          await broadcast.save().catch(() => {});
+        }
         automation.currentCameraSlotIndex = idx;
         automation.cameraStreamStartedAt = now;
         await automation.save();
@@ -972,6 +1012,7 @@ class BroadcastService {
             activeSlotIndex: idx,
             slotIndex: idx,
             cameraName: selectedCameraName,
+            mediaMtxPath: nextMediaMtxPath || automation.mediaMtxPath,
             durationSeconds: targetDuration,
             streamStartedAt: now.toISOString(),
             cameraStreamStartedAt: now.toISOString(),
@@ -989,6 +1030,7 @@ class BroadcastService {
           success: true,
           activeSlotIndex: idx,
           cameraName: selectedCameraName,
+          mediaMtxPath: nextMediaMtxPath || automation.mediaMtxPath,
           durationSeconds: targetDuration,
           cameraStreamStartedAt: now,
           uninterrupted: true,
@@ -1079,7 +1121,7 @@ class BroadcastService {
       const clipTitle = selectedSched.title || (m ? (m.originalName || m.filename) : '') || `Clip #${idx + 1}`;
       const targetDuration = Math.max(1, selectedSched.durationSeconds || (m && m.durationSec ? Math.round(m.durationSec) : 30));
 
-      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.ffmpegStatus === 'RUNNING';
+      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.gstreamerStatus === 'RUNNING' || automation.ffmpegStatus === 'RUNNING';
       const broadcast = automation.activeBroadcastId ? await Broadcast.findById(automation.activeBroadcastId) : null;
 
       const now = new Date();
@@ -1155,7 +1197,7 @@ class BroadcastService {
       const fPath = await youtubeService.downloadVideo(targetUrl, automation._id);
       automation.youtubeCachePath = fPath;
 
-      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.ffmpegStatus === 'RUNNING';
+      const isLive = ['LIVE', 'STREAMING'].includes(automation.status) || automation.gstreamerStatus === 'RUNNING' || automation.ffmpegStatus === 'RUNNING';
       const broadcast = automation.activeBroadcastId ? await Broadcast.findById(automation.activeBroadcastId) : null;
 
       const now = new Date();

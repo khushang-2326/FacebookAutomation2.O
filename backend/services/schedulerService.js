@@ -519,7 +519,11 @@ class SchedulerService {
       ).catch(() => {});
     } catch (err) {
       logger.error(`Failed to start broadcast for ${claimedAuto._id}: ${err.message}`);
-      await this._handleScheduledStartFailure(claimedAuto, err.message, claimedAuto.failureStage || 'STREAM');
+      const latestDoc = await Automation.findById(claimedAuto._id).catch(() => null);
+      const resolvedStage = (latestDoc?.failureStage && latestDoc.failureStage !== 'NONE')
+        ? latestDoc.failureStage
+        : 'STREAM';
+      await this._handleScheduledStartFailure(claimedAuto, err.message, resolvedStage);
     }
   }
 
@@ -541,6 +545,7 @@ class SchedulerService {
 
     const windowStart = currentDoc.retryWindowStartedAt ? new Date(currentDoc.retryWindowStartedAt) : now;
     const elapsedMs = now.getTime() - windowStart.getTime();
+    const isGstEngine = currentDoc.mediaEngine === 'GSTREAMER';
 
     if (elapsedMs < RETRY_WINDOW_MS) {
       // Within 5-minute retry window: keep retrying at regular intervals without showing hard error
@@ -558,6 +563,8 @@ class SchedulerService {
             status: 'SCHEDULED',
             healthStatus: 'WARNING',
             failureStage,
+            gstreamerStatus: isGstEngine ? 'FAILED' : currentDoc.gstreamerStatus,
+            mediaEngineStatus: 'FAILED',
             retryCount: newRetryCount,
             retryWindowStartedAt: windowStart,
             nextRetryScheduledAt: nextRetry,
@@ -597,6 +604,8 @@ class SchedulerService {
             status: 'FAILED',
             healthStatus: 'ERROR',
             failureStage,
+            gstreamerStatus: isGstEngine ? 'FAILED' : currentDoc.gstreamerStatus,
+            mediaEngineStatus: 'FAILED',
             retryWindowStartedAt: null,
             nextRetryScheduledAt: null,
             lastError: finalErrorMsg
@@ -732,6 +741,8 @@ class SchedulerService {
     }
 
     automation.status = 'PAUSED';
+    automation.gstreamerStatus = 'STOPPED';
+    automation.mediaEngineStatus = 'STOPPED';
     automation.healthStatus = 'OFFLINE';
     automation.retryCount = 0;
     automation.retryWindowStartedAt = null;
@@ -795,6 +806,9 @@ class SchedulerService {
     }
 
     automation.status = 'STOPPED';
+    automation.gstreamerStatus = 'STOPPED';
+    automation.mediaEngineStatus = 'STOPPED';
+    automation.ffmpegStatus = 'STOPPED';
     automation.healthStatus = 'OFFLINE';
     automation.activeBroadcastId = null;
     automation.currentCameraSlotIndex = 0; // Reset to Slot 1 for next clean start
@@ -886,7 +900,7 @@ class SchedulerService {
 
     await Automation.updateMany(
       { status: { $in: ['LIVE', 'STARTING', 'ROTATING'] } },
-      { $set: { status: 'STOPPED', healthStatus: 'OFFLINE', activeBroadcastId: null } }
+      { $set: { status: 'STOPPED', gstreamerStatus: 'STOPPED', mediaEngineStatus: 'STOPPED', ffmpegStatus: 'STOPPED', healthStatus: 'OFFLINE', activeBroadcastId: null } }
     );
 
     return true;

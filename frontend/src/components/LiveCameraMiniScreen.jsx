@@ -16,37 +16,56 @@ import {
   AlertCircle
 } from 'lucide-react';
 
+function extractCameraMtxPath(camObjOrId) {
+  if (!camObjOrId) return null;
+  if (typeof camObjOrId === 'object' && camObjOrId.mediaMtxPath && !String(camObjOrId.mediaMtxPath).startsWith('live_')) {
+    return camObjOrId.mediaMtxPath;
+  }
+  const rawId = typeof camObjOrId === 'object'
+    ? (camObjOrId._id || camObjOrId.id || '')
+    : String(camObjOrId || '');
+  if (!rawId) return null;
+  const clean = rawId.replace(/[^a-zA-Z0-9_]/g, '').slice(-12);
+  return clean ? `camera_${clean}` : null;
+}
+
 /**
  * Resolves deterministic stream path name for MediaMTX
  */
-export function getCameraStreamPath(automation) {
-  if (automation?.mediaMtxPath) return automation.mediaMtxPath;
-  if (automation?.activeBroadcastId?.mediaMtxPath) return automation.activeBroadcastId.mediaMtxPath;
+export function getCameraStreamPath(automation, slotIndexOverride = null) {
+  // For multi-camera RTSP schedules, resolve the currently active slot's registered /camera_<id> MediaMTX proxy path
+  if (Array.isArray(automation?.cameraSchedules) && automation.cameraSchedules.length > 0) {
+    const slotIdx = typeof slotIndexOverride === 'number'
+      ? slotIndexOverride
+      : (typeof automation?.currentCameraSlotIndex === 'number' ? automation.currentCameraSlotIndex : 0);
+    const activeSlot = automation.cameraSchedules[slotIdx] || automation.cameraSchedules[0];
+    if (activeSlot && activeSlot.cameraType !== 'WEBCAM' && activeSlot.cameraId) {
+      const slotPath = extractCameraMtxPath(activeSlot.cameraId);
+      if (slotPath) return slotPath;
+    }
+  }
+
+  if (automation?.mediaMtxPath && !String(automation.mediaMtxPath).startsWith('live_')) {
+    return automation.mediaMtxPath;
+  }
+  if (automation?.activeBroadcastId?.mediaMtxPath && !String(automation.activeBroadcastId.mediaMtxPath).startsWith('live_')) {
+    return automation.activeBroadcastId.mediaMtxPath;
+  }
+
+  const singleCamPath = extractCameraMtxPath(automation?.cameraId);
+  if (singleCamPath) return singleCamPath;
 
   const rawAutoId = typeof automation?._id === 'object'
     ? (automation._id._id || automation._id.id || '')
     : String(automation?._id || '');
   const cleanAutoId = rawAutoId ? rawAutoId.replace(/[^a-zA-Z0-9_]/g, '').slice(-12) : '';
 
-  if (Array.isArray(automation?.cameraSchedules) && automation.cameraSchedules.length > 1 && cleanAutoId) {
-    return `live_${cleanAutoId}`;
-  }
-  if (automation?.cameraId?.mediaMtxPath) return automation.cameraId.mediaMtxPath;
-  if (automation?.cameraId) {
-    const rawId = typeof automation.cameraId === 'object'
-      ? (automation.cameraId._id || automation.cameraId.id || '')
-      : String(automation.cameraId);
-    if (rawId) {
-      const clean = rawId.replace(/[^a-zA-Z0-9_]/g, '').slice(-12);
-      return `camera_${clean}`;
-    }
-  }
   if (automation?.sourceType === 'LOCAL_CAMERA') {
     if (cleanAutoId) {
       return `webcam_${cleanAutoId}`;
     }
   }
-  return 'camera_default';
+  return automation?.mediaMtxPath || automation?.activeBroadcastId?.mediaMtxPath || 'camera_default';
 }
 
 /**
@@ -81,16 +100,22 @@ export const LiveCameraMiniScreen = ({
   const isMultiCamera = Array.isArray(automation?.cameraSchedules) && automation.cameraSchedules.length > 1;
   const isWebcam = automation?.sourceType === 'LOCAL_CAMERA';
   const isStreamLive = automation
-    ? (automation.status === 'LIVE' || automation.status === 'ROTATING' || automation.status === 'STREAMING' || automation.ffmpegStatus === 'RUNNING')
+    ? (
+        automation.status === 'LIVE' ||
+        automation.status === 'ROTATING' ||
+        automation.gstreamerStatus === 'RUNNING' ||
+        (automation.mediaEngine !== 'GSTREAMER' && automation.ffmpegStatus === 'RUNNING')
+      )
     : true;
-  const streamName = explicitStreamPath || getCameraStreamPath(automation);
-
   // Dynamic Camera Slot State (auto-updated by socket and prop sync)
   const [currentSlotIndex, setCurrentSlotIndex] = useState(automation?.currentCameraSlotIndex ?? 0);
   const [currentCameraName, setCurrentCameraName] = useState(null);
+  const [explicitSocketPath, setExplicitSocketPath] = useState(null);
   const [reconnectKey, setReconnectKey] = useState(0);
   const [isSwitching, setIsSwitching] = useState(false);
   const [switchingLabel, setSwitchingLabel] = useState('');
+
+  const streamName = explicitStreamPath || explicitSocketPath || getCameraStreamPath(automation, currentSlotIndex);
 
   const activeSlotCamera = isMultiCamera && Array.isArray(automation?.cameraSchedules)
     ? automation.cameraSchedules[currentSlotIndex]
@@ -204,16 +229,23 @@ export const LiveCameraMiniScreen = ({
       const incomingId = String(data?.automationId || '');
       if (incomingId && incomingId === String(rawAutoId)) {
         const slotIdx = data.activeSlotIndex !== undefined ? data.activeSlotIndex : data.slotIndex;
-        const newCameraName = data.cameraName || `Camera #${(slotIdx ?? 0) + 1}`;
-        console.log(`[LiveCameraMiniScreen] Camera switched dynamically: Slot #${(slotIdx ?? 0) + 1} (${newCameraName})`);
+        const resolvedIdx = slotIdx ?? 0;
+        const newCameraName = data.cameraName || `Camera #${resolvedIdx + 1}`;
+        const nextStreamPath = data.mediaMtxPath || getCameraStreamPath(automation, resolvedIdx);
+        console.log(`[LiveCameraMiniScreen] Camera switched dynamically: Slot #${resolvedIdx + 1} (${newCameraName}) -> /${nextStreamPath}`);
 
-        setCurrentSlotIndex(slotIdx ?? 0);
+        setCurrentSlotIndex(resolvedIdx);
         setCurrentCameraName(newCameraName);
+        if (data.mediaMtxPath) {
+          setExplicitSocketPath(data.mediaMtxPath);
+        } else {
+          setExplicitSocketPath(null);
+        }
 
-        // For continuous / uninterrupted multi-camera streams, keep the WebRTC connection alive without blanking
-        if (data.uninterrupted || isMultiCamera) {
+        // Only skip preview reconnect when the underlying MediaMTX stream path stayed identical
+        if ((data.uninterrupted || isMultiCamera) && nextStreamPath === streamName) {
           setIsSwitching(true);
-          setSwitchingLabel(`Active: Slot #${(slotIdx ?? 0) + 1} (${newCameraName})`);
+          setSwitchingLabel(`Active: Slot #${resolvedIdx + 1} (${newCameraName})`);
           setTimeout(() => {
             setIsSwitching(false);
           }, 800);
@@ -221,7 +253,7 @@ export const LiveCameraMiniScreen = ({
         }
 
         setIsSwitching(true);
-        setSwitchingLabel(`Switching to Slot #${(slotIdx ?? 0) + 1}: ${newCameraName}`);
+        setSwitchingLabel(`Switching preview to Slot #${resolvedIdx + 1}: ${newCameraName}`);
 
         // Immediate cleanup of existing connection
         if (pcRef.current) {
@@ -244,13 +276,13 @@ export const LiveCameraMiniScreen = ({
           } catch (_) {}
         }
 
-        // Wait 550ms for replacement FFmpeg process to connect to MediaMTX & publish keyframe
+        const delayMs = data.uninterrupted ? 150 : 550;
         setTimeout(() => {
           setIsSwitching(false);
           webrtcRetryCountRef.current = 0;
           setRetryCount(0);
           setReconnectKey((prev) => prev + 1);
-        }, 550);
+        }, delayMs);
       }
     };
 
@@ -258,7 +290,7 @@ export const LiveCameraMiniScreen = ({
     return () => {
       socket.off('camera:active_switched', handleCameraSwitched);
     };
-  }, [socket, rawAutoId]);
+  }, [socket, rawAutoId, automation, streamName, isMultiCamera]);
 
   // Sync FPS dynamically from telemetry prop or configured targetFps
   useEffect(() => {
@@ -311,6 +343,7 @@ export const LiveCameraMiniScreen = ({
     if (automation?.currentCameraSlotIndex !== undefined && automation.currentCameraSlotIndex !== currentSlotIndex) {
       console.log(`[LiveCameraMiniScreen] Prop currentCameraSlotIndex changed to:`, automation.currentCameraSlotIndex);
       setCurrentSlotIndex(automation.currentCameraSlotIndex);
+      setExplicitSocketPath(null);
       webrtcRetryCountRef.current = 0;
       setRetryCount(0);
       setReconnectKey((prev) => prev + 1);

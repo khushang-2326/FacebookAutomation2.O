@@ -18,13 +18,17 @@ yarn-error.log*
 *.zip
 dist-electron/
 build/
+build-resources/
 dist/
 
 # Electron build output
 release/
 
-# Runtime / trial / temporary data
+# Runtime / trial / temporary data / logs / python cache
 *.dat
+*.log
+__pycache__/
+*.pyc
 
 # Media uploads (preserve folder with .gitkeep)
 backend/uploads/*

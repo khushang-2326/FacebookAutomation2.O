@@ -114,6 +114,7 @@ class CameraService {
 
     const env = {
       ...process.env,
+      ...(runtimeInfo.env || {}),
       GSTREAMER_BIN: runtimeInfo.binDir,
       PATH: `${runtimeInfo.binDir};${process.env.PATH || ''}`
     };
@@ -262,6 +263,7 @@ class CameraService {
 
     const env = {
       ...process.env,
+      ...(runtimeInfo.env || {}),
       GSTREAMER_BIN: runtimeInfo.binDir,
       PATH: `${runtimeInfo.binDir};${process.env.PATH || ''}`
     };

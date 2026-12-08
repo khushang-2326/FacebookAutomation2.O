@@ -47,4 +47,24 @@ describe('GStreamer Runtime Detector', () => {
     expect(summary.activeH264Encoder).toBeDefined();
     expect(summary.activeH265Encoder).toBeDefined();
   });
+
+  test('should detect wasapi2src/wasapisrc and resolve WASAPI device IDs safely', () => {
+    const runtime = gstreamerRuntimeDetector.detectRuntime();
+    expect(runtime.plugins.wasapi2src || runtime.plugins.wasapisrc).toBe(true);
+
+    const sampleGuid = '{0.0.1.00000000}.{539d7118-0235-441d-b9ec-b7532948387e}';
+    expect(gstreamerRuntimeDetector.resolveAudioDeviceId(sampleGuid)).toBe(sampleGuid);
+    expect(gstreamerRuntimeDetector.resolveAudioDeviceId('default')).toBeNull();
+    expect(gstreamerRuntimeDetector.resolveAudioDeviceId('__NonExistent_Fake_Mic_999__')).toBeNull();
+
+    if (process.platform === 'win32') {
+      const audioDevs = gstreamerRuntimeDetector.enumerateAudioDevices(true);
+      expect(Array.isArray(audioDevs)).toBe(true);
+      if (audioDevs.length > 0) {
+        const first = audioDevs[0];
+        expect(first.wasapiId).toMatch(/^\{[0-9a-f.]+\}/i);
+        expect(gstreamerRuntimeDetector.resolveAudioDeviceId(first.name)).toBe(first.wasapiId);
+      }
+    }
+  });
 });
